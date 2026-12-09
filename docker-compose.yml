@@ -90,24 +90,18 @@ services:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
-  # -------------------------------------------------------- Object Store (Garage)
+  # -------------------------------------------------------- Object Store (Garage v2)
   minio:
     image: dxflrs/garage:v2.0.0
     container_name: lakehouse-minio
     ports:
-      - "9000:3900"   # S3 API exposed on 9000
-      - "9001:3903"   # Admin API exposed on 9001
+      - "9000:3900"   # S3 API exposed on host 9000
+      - "9001:3903"   # Admin API exposed on host 9001
     environment:
-      GARAGE_RPC_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-      GARAGE_METADATA_DIR: "/var/lib/garage/meta"
-      GARAGE_DATA_DIR: "/var/lib/garage/data"
-      GARAGE_S3_API: "0.0.0.0:3900"
-      GARAGE_RPC_BIND_ADDR: "0.0.0.0:3901"
-      GARAGE_ADMIN_API: "0.0.0.0:3903"
-      GARAGE_S3_REGION: "us-east-1"
-    command: ["/garage", "server"]
+      GARAGE_CONFIG_FILE: "/var/lib/garage/garage.toml"
     volumes:
       - minio_data:/var/lib/garage
+    command: ["/garage", "server"]
 
   minio-init:
     image: python:3.11-slim
@@ -115,37 +109,92 @@ services:
     depends_on:
       - minio
     restart: "no"
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        pip install --no-cache-dir boto3 &&
+        pip install --no-cache-dir boto3 requests &&
         python - <<'PY'
-        import os, time, boto3
+        import time, requests, boto3
         from botocore.exceptions import ClientError
 
-        endpoint = "http://minio:3900"
-        key = os.environ["MINIO_ROOT_USER"]
-        secret = os.environ["MINIO_ROOT_PASSWORD"]
+        admin_url = "http://minio:3903"
+        s3_url = "http://minio:3900"
+        headers = {
+            "Authorization": "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "Content-Type": "application/json",
+        }
+
+        status = None
+        for _ in range(30):
+            try:
+                r = requests.get(f"{admin_url}/v2/GetClusterStatus", headers=headers, timeout=3)
+                if r.status_code == 200:
+                    status = r.json()
+                    break
+            except Exception:
+                pass
+            time.sleep(2)
+        if not status:
+            raise RuntimeError("Garage Admin API did not become ready")
+
+        nodes = status.get("nodes", [])
+        if not nodes:
+            raise RuntimeError("No Garage nodes found in cluster status")
+        node_id = nodes[0]["id"]
+
+        layout = requests.get(f"{admin_url}/v2/GetClusterLayout", headers=headers, timeout=5).json()
+        if layout.get("version", 0) == 0:
+            requests.post(
+                f"{admin_url}/v2/UpdateClusterLayout",
+                headers=headers,
+                json={
+                    "roles": [{
+                        "id": node_id,
+                        "zone": "dc1",
+                        "capacity": 10737418240,
+                        "tags": []
+                    }]
+                },
+                timeout=5,
+            ).raise_for_status()
+            next_ver = layout.get("version", 0) + 1
+            requests.post(
+                f"{admin_url}/v2/ApplyClusterLayout",
+                headers=headers,
+                json={"version": next_ver},
+                timeout=5,
+            ).raise_for_status()
+            time.sleep(2)
+
+        # Reuse existing key if already created, otherwise create a valid GK... key
+        keys = requests.get(f"{admin_url}/v2/ListKeys", headers=headers, timeout=5).json()
+        existing = next((k for k in keys if k.get("name") == "lakehouse-key"), None)
+        if existing:
+            key_info = requests.get(
+                f"{admin_url}/v2/GetKeyInfo",
+                headers=headers,
+                params={"id": existing["id"], "showSecretKey": "true"},
+                timeout=5,
+            ).json()
+        else:
+            key_info = requests.post(
+                f"{admin_url}/v2/CreateKey",
+                headers=headers,
+                json={"name": "lakehouse-key"},
+                timeout=5,
+            ).json()
+
+        key_id = key_info["accessKeyId"]
+        secret_key = key_info["secretAccessKey"]
+        print(f"Using Garage key: {key_id}")
 
         s3 = boto3.client(
             "s3",
-            endpoint_url=endpoint,
-            aws_access_key_id=key,
-            aws_secret_access_key=secret,
+            endpoint_url=s3_url,
+            aws_access_key_id=key_id,
+            aws_secret_access_key=secret_key,
             region_name="us-east-1",
         )
-
-        for _ in range(30):
-            try:
-                s3.list_buckets()
-                break
-            except Exception:
-                time.sleep(2)
-        else:
-            raise RuntimeError("S3 endpoint did not become ready in time")
 
         for bucket in ["bronze", "silver", "checkpoints"]:
             try:
@@ -154,7 +203,22 @@ services:
                 code = e.response.get("Error", {}).get("Code", "")
                 if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
                     raise
-        print("Buckets ready: bronze, silver, checkpoints")
+
+            buckets_info = requests.get(f"{admin_url}/v2/ListBuckets", headers=headers, timeout=5).json()
+            for b in buckets_info:
+                if any(g.get("name") == bucket for g in b.get("globalAliases", [])):
+                    requests.post(
+                        f"{admin_url}/v2/AllowBucketKey",
+                        headers=headers,
+                        json={
+                            "bucketId": b["id"],
+                            "accessKeyId": key_id,
+                            "permissions": {"read": True, "write": True, "owner": True},
+                        },
+                        timeout=5,
+                    ).raise_for_status()
+
+        print("Garage layout & buckets ready: bronze, silver, checkpoints")
         PY
 
   # ------------------------------------------------------------- Postgres
