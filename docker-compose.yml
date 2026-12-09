@@ -112,13 +112,11 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        pip install --no-cache-dir boto3 requests &&
+        pip install --no-cache-dir requests &&
         python - <<'PY'
-        import time, requests, boto3
-        from botocore.exceptions import ClientError
+        import time, requests
 
         admin_url = "http://minio:3903"
-        s3_url = "http://minio:3900"
         headers = {
             "Authorization": "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "Content-Type": "application/json",
@@ -166,7 +164,6 @@ services:
             ).raise_for_status()
             time.sleep(2)
 
-        # Reuse existing key if already created, otherwise create a valid GK... key
         keys = requests.get(f"{admin_url}/v2/ListKeys", headers=headers, timeout=5).json()
         existing = next((k for k in keys if k.get("name") == "lakehouse-key"), None)
         if existing:
@@ -186,37 +183,37 @@ services:
 
         key_id = key_info["accessKeyId"]
         secret_key = key_info["secretAccessKey"]
-        print(f"Using Garage key: {key_id}")
+        print(f"Garage Key ID: {key_id}")
+        print(f"Garage Secret Key: {secret_key}")
 
-        s3 = boto3.client(
-            "s3",
-            endpoint_url=s3_url,
-            aws_access_key_id=key_id,
-            aws_secret_access_key=secret_key,
-            region_name="us-east-1",
-        )
+        buckets_info = requests.get(f"{admin_url}/v2/ListBuckets", headers=headers, timeout=5).json()
+        by_alias = {}
+        for b in buckets_info:
+            for g in b.get("globalAliases", []):
+                by_alias[g.get("name")] = b["id"]
 
         for bucket in ["bronze", "silver", "checkpoints"]:
-            try:
-                s3.create_bucket(Bucket=bucket)
-            except ClientError as e:
-                code = e.response.get("Error", {}).get("Code", "")
-                if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
-                    raise
+            if bucket not in by_alias:
+                created = requests.post(
+                    f"{admin_url}/v2/CreateBucket",
+                    headers=headers,
+                    json={"globalAlias": bucket},
+                    timeout=5,
+                ).json()
+                bucket_id = created["id"]
+            else:
+                bucket_id = by_alias[bucket]
 
-            buckets_info = requests.get(f"{admin_url}/v2/ListBuckets", headers=headers, timeout=5).json()
-            for b in buckets_info:
-                if any(g.get("name") == bucket for g in b.get("globalAliases", [])):
-                    requests.post(
-                        f"{admin_url}/v2/AllowBucketKey",
-                        headers=headers,
-                        json={
-                            "bucketId": b["id"],
-                            "accessKeyId": key_id,
-                            "permissions": {"read": True, "write": True, "owner": True},
-                        },
-                        timeout=5,
-                    ).raise_for_status()
+            requests.post(
+                f"{admin_url}/v2/AllowBucketKey",
+                headers=headers,
+                json={
+                    "bucketId": bucket_id,
+                    "accessKeyId": key_id,
+                    "permissions": {"read": True, "write": True, "owner": True},
+                },
+                timeout=5,
+            ).raise_for_status()
 
         print("Garage layout & buckets ready: bronze, silver, checkpoints")
         PY
