@@ -1,0 +1,2 @@
+confluent-kafka>=2.3,<3
+pydantic>=2.5,<3

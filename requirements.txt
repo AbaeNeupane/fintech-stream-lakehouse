@@ -1,0 +1,15 @@
+annotated-types==0.8.0
+colorama==0.4.6
+confluent-kafka==2.16.2
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+py4j==0.10.9.7
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+pyspark==3.5.1
+pytest==8.4.2
+ruff==0.17.6
+typing-inspection==0.4.5
+typing_extensions==4.16.0

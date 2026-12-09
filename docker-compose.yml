@@ -1,0 +1,282 @@
+# Fault-Tolerant Streaming & Lakehouse Pipeline
+# Kafka (KRaft) -> Spark Structured Streaming -> S3/Garage (Bronze/Silver) -> Airflow + DuckDB -> Postgres -> dbt (Gold)
+
+name: lakehouse
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: lakehouse-airflow:local
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-password123}@postgres:5432/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-local-dev-secret-key-change-me}
+    AIRFLOW__WEBSERVER__WORKERS: "2"
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+    # Settings read by the DAG (os.environ) and by dbt (env_var in profiles.yml)
+    PG_HOST: postgres
+    PG_PORT: "5432"
+    PG_DB: ${POSTGRES_DB:-warehouse}
+    PG_USER: ${POSTGRES_USER:-lakehouse}
+    PG_PASSWORD: ${POSTGRES_PASSWORD:-password123}
+    MINIO_ENDPOINT: minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
+    MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+    SILVER_BUCKET: ${SILVER_BUCKET:-silver}
+    DBT_PROFILES_DIR: /opt/airflow/dbt_project
+    DBT_TARGET_PATH: /tmp/dbt_target
+    DBT_LOG_PATH: /tmp/dbt_logs
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./dbt_project:/opt/airflow/dbt_project
+    - airflow_logs:/opt/airflow/logs
+
+services:
+  # ---------------------------------------------------------------- Kafka
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: lakehouse-kafka
+    ports:
+      - "9092:9092"   # host access (producer run from your machine)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,INTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: lakehouse-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic payment-events --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic dlq-events --partitions 1 --replication-factor 1 &&
+        echo "Topics ready"
+
+  # Optional UI for browsing topics (docker compose --profile tools up -d kafka-ui)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: lakehouse-kafka-ui
+    profiles: ["tools"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "8082:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+
+  # -------------------------------------------------------- Object Store (Garage)
+  minio:
+    image: dxflrs/garage:v2.0.0
+    container_name: lakehouse-minio
+    ports:
+      - "9000:3900"   # S3 API exposed on 9000
+      - "9001:3903"   # Admin API exposed on 9001
+    environment:
+      GARAGE_RPC_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      GARAGE_METADATA_DIR: "/var/lib/garage/meta"
+      GARAGE_DATA_DIR: "/var/lib/garage/data"
+      GARAGE_S3_API: "0.0.0.0:3900"
+      GARAGE_RPC_BIND_ADDR: "0.0.0.0:3901"
+      GARAGE_ADMIN_API: "0.0.0.0:3903"
+      GARAGE_S3_REGION: "us-east-1"
+    command: ["/garage", "server"]
+    volumes:
+      - minio_data:/var/lib/garage
+
+  minio-init:
+    image: python:3.11-slim
+    container_name: lakehouse-minio-init
+    depends_on:
+      - minio
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --no-cache-dir boto3 &&
+        python - <<'PY'
+        import os, time, boto3
+        from botocore.exceptions import ClientError
+
+        endpoint = "http://minio:3900"
+        key = os.environ["MINIO_ROOT_USER"]
+        secret = os.environ["MINIO_ROOT_PASSWORD"]
+
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            aws_access_key_id=key,
+            aws_secret_access_key=secret,
+            region_name="us-east-1",
+        )
+
+        for _ in range(30):
+            try:
+                s3.list_buckets()
+                break
+            except Exception:
+                time.sleep(2)
+        else:
+            raise RuntimeError("S3 endpoint did not become ready in time")
+
+        for bucket in ["bronze", "silver", "checkpoints"]:
+            try:
+                s3.create_bucket(Bucket=bucket)
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code", "")
+                if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                    raise
+        print("Buckets ready: bronze, silver, checkpoints")
+        PY
+
+  # ------------------------------------------------------------- Postgres
+  postgres:
+    image: postgres:15-alpine
+    container_name: lakehouse-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lakehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password123}
+      POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lakehouse} -d ${POSTGRES_DB:-warehouse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------- Spark
+  # Runs the streaming job in local mode (2 cores) so the whole stack fits on a 4-core laptop.
+  spark-streaming:
+    image: apache/spark:3.5.1-python3
+    container_name: lakehouse-spark
+    user: root                      # lets Ivy write its package cache to the named volume
+    restart: on-failure:5           # job resumes from its checkpoints after a crash
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - "4040:4040"                 # Spark UI
+    environment:
+      PYTHONUNBUFFERED: "1"
+      KAFKA_BOOTSTRAP: kafka:29092
+      S3_ENDPOINT: http://minio:3900
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+      WATERMARK_DELAY: ${WATERMARK_DELAY:-20 minutes}
+      TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-15 seconds}
+    volumes:
+      - ./spark_jobs:/opt/spark_jobs:ro
+      - spark_ivy:/tmp/.ivy2
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1,org.apache.hadoop:hadoop-aws:3.3.4
+      - --conf
+      - spark.jars.ivy=/tmp/.ivy2
+      - /opt/spark_jobs/stream_processor.py
+
+  # -------------------------------------------------------------- Airflow
+  airflow-init:
+    <<: *airflow-common
+    container_name: lakehouse-airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        airflow db migrate
+        airflow users create \
+          --username "$$AIRFLOW_ADMIN_USER" --password "$$AIRFLOW_ADMIN_PASSWORD" \
+          --firstname Lakehouse --lastname Admin --role Admin --email admin@example.com || true
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: lakehouse-airflow-web
+    command: webserver
+    ports:
+      - "8081:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: lakehouse-airflow-scheduler
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ------------------------------------------------------------- Producer
+  # docker compose --profile producer up -d --build producer
+  producer:
+    build: ./producer
+    container_name: lakehouse-producer
+    profiles: ["producer"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command:
+      - --bootstrap
+      - kafka:29092
+      - --rate
+      - "${PRODUCER_RATE:-50}"
+      - --fault-rate
+      - "${PRODUCER_FAULT_RATE:-0.05}"
+
+volumes:
+  minio_data:
+  pg_data:
+  spark_ivy:
+  airflow_logs:
