@@ -90,133 +90,48 @@ services:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
-  # -------------------------------------------------------- Object Store (Garage v2)
+  # Object Store (Garage v2)
+  # S3-compatible object store. The service keeps the name "minio" so the rest of the
+  # stack is unchanged, but the image is RustFS (MinIO's images were withdrawn).
   minio:
-    image: dxflrs/garage:v2.0.0
+    image: rustfs/rustfs:latest
     container_name: lakehouse-minio
-    ports:
-      - "9000:3900"   # S3 API exposed on host 9000
-      - "9001:3903"   # Admin API exposed on host 9001
     environment:
-      GARAGE_CONFIG_FILE: "/var/lib/garage/garage.toml"
+      RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
+      RUSTFS_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Console
     volumes:
-      - minio_data:/var/lib/garage
-    command: ["/garage", "server"]
+      - minio_data:/data
 
   minio-init:
-    image: python:3.11-slim
+    image: rustfs/rc:latest
     container_name: lakehouse-minio-init
     depends_on:
       - minio
     restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        pip install --no-cache-dir requests &&
-        python - <<'PY'
-        import time, requests
-
-        admin_url = "http://minio:3903"
-        headers = {
-            "Authorization": "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "Content-Type": "application/json",
-        }
-
-        status = None
-        for _ in range(30):
-            try:
-                r = requests.get(f"{admin_url}/v2/GetClusterStatus", headers=headers, timeout=3)
-                if r.status_code == 200:
-                    status = r.json()
-                    break
-            except Exception:
-                pass
-            time.sleep(2)
-        if not status:
-            raise RuntimeError("Garage Admin API did not become ready")
-
-        nodes = status.get("nodes", [])
-        if not nodes:
-            raise RuntimeError("No Garage nodes found in cluster status")
-        node_id = nodes[0]["id"]
-
-        layout = requests.get(f"{admin_url}/v2/GetClusterLayout", headers=headers, timeout=5).json()
-        if layout.get("version", 0) == 0:
-            requests.post(
-                f"{admin_url}/v2/UpdateClusterLayout",
-                headers=headers,
-                json={
-                    "roles": [{
-                        "id": node_id,
-                        "zone": "dc1",
-                        "capacity": 10737418240,
-                        "tags": []
-                    }]
-                },
-                timeout=5,
-            ).raise_for_status()
-            next_ver = layout.get("version", 0) + 1
-            requests.post(
-                f"{admin_url}/v2/ApplyClusterLayout",
-                headers=headers,
-                json={"version": next_ver},
-                timeout=5,
-            ).raise_for_status()
-            time.sleep(2)
-
-        keys = requests.get(f"{admin_url}/v2/ListKeys", headers=headers, timeout=5).json()
-        existing = next((k for k in keys if k.get("name") == "lakehouse-key"), None)
-        if existing:
-            key_info = requests.get(
-                f"{admin_url}/v2/GetKeyInfo",
-                headers=headers,
-                params={"id": existing["id"], "showSecretKey": "true"},
-                timeout=5,
-            ).json()
-        else:
-            key_info = requests.post(
-                f"{admin_url}/v2/CreateKey",
-                headers=headers,
-                json={"name": "lakehouse-key"},
-                timeout=5,
-            ).json()
-
-        key_id = key_info["accessKeyId"]
-        secret_key = key_info["secretAccessKey"]
-        print(f"Garage Key ID: {key_id}")
-        print(f"Garage Secret Key: {secret_key}")
-
-        buckets_info = requests.get(f"{admin_url}/v2/ListBuckets", headers=headers, timeout=5).json()
-        by_alias = {}
-        for b in buckets_info:
-            for g in b.get("globalAliases", []):
-                by_alias[g.get("name")] = b["id"]
-
-        for bucket in ["bronze", "silver", "checkpoints"]:
-            if bucket not in by_alias:
-                created = requests.post(
-                    f"{admin_url}/v2/CreateBucket",
-                    headers=headers,
-                    json={"globalAlias": bucket},
-                    timeout=5,
-                ).json()
-                bucket_id = created["id"]
-            else:
-                bucket_id = by_alias[bucket]
-
-            requests.post(
-                f"{admin_url}/v2/AllowBucketKey",
-                headers=headers,
-                json={
-                    "bucketId": bucket_id,
-                    "accessKeyId": key_id,
-                    "permissions": {"read": True, "write": True, "owner": True},
-                },
-                timeout=5,
-            ).raise_for_status()
-
-        print("Garage layout & buckets ready: bronze, silver, checkpoints")
-        PY
+        /usr/bin/rc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" || true
+        i=0
+        until /usr/bin/rc ls local >/dev/null 2>&1; do
+          i=$$((i+1))
+          if [ "$$i" -gt 60 ]; then echo "Object store not reachable"; exit 1; fi
+          echo "Waiting for object store..."; sleep 2
+        done
+        for bucket in bronze silver checkpoints; do
+          /usr/bin/rc ls "local/$$bucket" >/dev/null 2>&1 || /usr/bin/rc mb "local/$$bucket" || exit 1
+        done
+        echo "Buckets ready: bronze, silver, checkpoints"
 
   # ------------------------------------------------------------- Postgres
   postgres:
