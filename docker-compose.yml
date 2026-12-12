@@ -1,5 +1,9 @@
-# Fault-Tolerant Streaming & Lakehouse Pipeline
-# Kafka (KRaft) -> Spark Structured Streaming -> S3/Garage (Bronze/Silver) -> Airflow + DuckDB -> Postgres -> dbt (Gold)
+# PulseFlow: Fault-Tolerant Streaming & Lakehouse Pipeline
+# Kafka (KRaft) -> Spark Structured Streaming -> RustFS (Bronze/Silver) -> Airflow + DuckDB -> Postgres -> dbt (Gold)
+#
+# All secrets and host ports come from .env (copy .env.example to .env first).
+# Container-to-container traffic always uses the fixed internal ports (kafka:29092, rustfs:9000,
+# postgres:5432), so changing a host port in .env never breaks the other services.
 
 name: lakehouse
 
@@ -11,20 +15,20 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
     AIRFLOW__CORE__PARALLELISM: "4"
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-lakehouse}:${POSTGRES_PASSWORD:-password123}@postgres:5432/airflow
-    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-local-dev-secret-key-change-me}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/airflow"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_SECRET_KEY:?set AIRFLOW_SECRET_KEY in .env}"
     AIRFLOW__WEBSERVER__WORKERS: "2"
     AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
-    # Settings read by the DAG (os.environ) and by dbt (env_var in profiles.yml)
+    # Read by the DAG (os.environ) and by dbt (env_var in profiles.yml)
     PG_HOST: postgres
     PG_PORT: "5432"
-    PG_DB: ${POSTGRES_DB:-warehouse}
-    PG_USER: ${POSTGRES_USER:-lakehouse}
-    PG_PASSWORD: ${POSTGRES_PASSWORD:-password123}
-    MINIO_ENDPOINT: minio:9000
-    MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
-    MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
-    SILVER_BUCKET: ${SILVER_BUCKET:-silver}
+    PG_DB: "${POSTGRES_DB:-warehouse}"
+    PG_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
+    PG_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    S3_ENDPOINT: "http://rustfs:9000"
+    S3_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}"
+    S3_SECRET_KEY: "${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}"
+    SILVER_BUCKET: "${SILVER_BUCKET:-silver}"
     DBT_PROFILES_DIR: /opt/airflow/dbt_project
     DBT_TARGET_PATH: /tmp/dbt_target
     DBT_LOG_PATH: /tmp/dbt_logs
@@ -34,17 +38,17 @@ x-airflow-common: &airflow-common
     - airflow_logs:/opt/airflow/logs
 
 services:
-  # ---------------------------------------------------------------- Kafka
+  # Kafka
   kafka:
     image: apache/kafka:3.7.0
     container_name: lakehouse-kafka
     ports:
-      - "9092:9092"   # host access (producer run from your machine)
+      - "${KAFKA_PORT:-9092}:9092"   # host access (tools running on your machine)
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,INTERNAL://:29092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://localhost:${KAFKA_PORT:-9092},INTERNAL://kafka:29092"
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
@@ -56,7 +60,8 @@ services:
       KAFKA_NUM_PARTITIONS: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      # Uses the INTERNAL listener so it still works when KAFKA_PORT is not 9092
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list"]
       interval: 10s
       timeout: 10s
       retries: 10
@@ -69,12 +74,15 @@ services:
       kafka:
         condition: service_healthy
     restart: "no"
+    environment:
+      SOURCE_TOPIC: "${SOURCE_TOPIC:-payment-events}"
+      DLQ_TOPIC: "${DLQ_TOPIC:-dlq-events}"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic payment-events --partitions 3 --replication-factor 1 &&
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic dlq-events --partitions 1 --replication-factor 1 &&
-        echo "Topics ready"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$SOURCE_TOPIC" --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$DLQ_TOPIC" --partitions 1 --replication-factor 1 &&
+        echo "Topics ready: $$SOURCE_TOPIC, $$DLQ_TOPIC"
 
   # Optional UI for browsing topics (docker compose --profile tools up -d kafka-ui)
   kafka-ui:
@@ -85,75 +93,78 @@ services:
       kafka-init:
         condition: service_completed_successfully
     ports:
-      - "8082:8080"
+      - "${KAFKA_UI_PORT:-8082}:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
-  # Object Store (Garage v2)
-  # S3-compatible object store. The service keeps the name "minio" so the rest of the
-  # stack is unchanged, but the image is RustFS (MinIO's images were withdrawn).
-  minio:
+  # RustFS (S3 object store)
+  # MinIO's official images were withdrawn, so the lakehouse buckets live in RustFS,
+  # an S3-compatible store. Spark (s3a://) and DuckDB (s3://) talk to it on rustfs:9000.
+  rustfs:
     image: rustfs/rustfs:latest
-    container_name: lakehouse-minio
+    container_name: lakehouse-rustfs
     environment:
-      RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
-      RUSTFS_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
+      RUSTFS_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}"
+      RUSTFS_SECRET_KEY: "${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}"
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_CONSOLE_ADDRESS: ":9001"
       RUSTFS_CONSOLE_ENABLE: "true"
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Console
+      - "${RUSTFS_API_PORT:-9000}:9000"        # S3 API
+      - "${RUSTFS_CONSOLE_PORT:-9001}:9001"    # Web console
     volumes:
-      - minio_data:/data
+      - rustfs_data:/data
 
-  minio-init:
+  rustfs-init:
     image: rustfs/rc:latest
-    container_name: lakehouse-minio-init
+    container_name: lakehouse-rustfs-init
     depends_on:
-      - minio
+      - rustfs
     restart: "no"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-password123}
+      RUSTFS_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}"
+      RUSTFS_SECRET_KEY: "${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}"
+      BRONZE_BUCKET: "${BRONZE_BUCKET:-bronze}"
+      SILVER_BUCKET: "${SILVER_BUCKET:-silver}"
+      CHECKPOINT_BUCKET: "${CHECKPOINT_BUCKET:-checkpoints}"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        /usr/bin/rc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" || true
+        /usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" || true
         i=0
         until /usr/bin/rc ls local >/dev/null 2>&1; do
           i=$$((i+1))
           if [ "$$i" -gt 60 ]; then echo "Object store not reachable"; exit 1; fi
           echo "Waiting for object store..."; sleep 2
         done
-        for bucket in bronze silver checkpoints; do
+        for bucket in "$$BRONZE_BUCKET" "$$SILVER_BUCKET" "$$CHECKPOINT_BUCKET"; do
           /usr/bin/rc ls "local/$$bucket" >/dev/null 2>&1 || /usr/bin/rc mb "local/$$bucket" || exit 1
         done
-        echo "Buckets ready: bronze, silver, checkpoints"
+        echo "Buckets ready: $$BRONZE_BUCKET, $$SILVER_BUCKET, $$CHECKPOINT_BUCKET"
 
-  # ------------------------------------------------------------- Postgres
+  # Postgres
   postgres:
     image: postgres:15-alpine
     container_name: lakehouse-postgres
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-lakehouse}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password123}
-      POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+      POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER in .env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: "${POSTGRES_DB:-warehouse}"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lakehouse} -d ${POSTGRES_DB:-warehouse}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  # ---------------------------------------------------------------- Spark
-  # Runs the streaming job in local mode (2 cores) so the whole stack fits on a 4-core laptop.
+  # Spark
+  # Runs the streaming job in local mode so the whole stack fits on a 4-core laptop.
   spark-streaming:
     image: apache/spark:3.5.1-python3
     container_name: lakehouse-spark
@@ -162,34 +173,39 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-      minio-init:
+      rustfs-init:
         condition: service_completed_successfully
     ports:
-      - "4040:4040"                 # Spark UI
+      - "${SPARK_UI_PORT:-4040}:4040"
     environment:
       PYTHONUNBUFFERED: "1"
       KAFKA_BOOTSTRAP: kafka:29092
-      S3_ENDPOINT: http://minio:3900
-      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-admin}
-      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-password123}
-      WATERMARK_DELAY: ${WATERMARK_DELAY:-20 minutes}
-      TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-15 seconds}
+      SOURCE_TOPIC: "${SOURCE_TOPIC:-payment-events}"
+      DLQ_TOPIC: "${DLQ_TOPIC:-dlq-events}"
+      S3_ENDPOINT: "http://rustfs:9000"
+      S3_ACCESS_KEY: "${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}"
+      S3_SECRET_KEY: "${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}"
+      BRONZE_BUCKET: "${BRONZE_BUCKET:-bronze}"
+      SILVER_BUCKET: "${SILVER_BUCKET:-silver}"
+      CHECKPOINT_BUCKET: "${CHECKPOINT_BUCKET:-checkpoints}"
+      WATERMARK_DELAY: "${WATERMARK_DELAY:-20 minutes}"
+      TRIGGER_INTERVAL: "${TRIGGER_INTERVAL:-15 seconds}"
     volumes:
       - ./spark_jobs:/opt/spark_jobs:ro
       - spark_ivy:/tmp/.ivy2
     command:
       - /opt/spark/bin/spark-submit
       - --master
-      - local[2]
+      - "local[${SPARK_CORES:-2}]"
       - --driver-memory
-      - 1g
+      - "${SPARK_DRIVER_MEMORY:-1g}"
       - --packages
       - org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1,org.apache.hadoop:hadoop-aws:3.3.4
       - --conf
       - spark.jars.ivy=/tmp/.ivy2
       - /opt/spark_jobs/stream_processor.py
 
-  # -------------------------------------------------------------- Airflow
+  #  Airflow
   airflow-init:
     <<: *airflow-common
     container_name: lakehouse-airflow-init
@@ -207,15 +223,15 @@ services:
           --firstname Lakehouse --lastname Admin --role Admin --email admin@example.com || true
     environment:
       <<: *airflow-env
-      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
-      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:?set AIRFLOW_ADMIN_USER in .env}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}"
 
   airflow-webserver:
     <<: *airflow-common
     container_name: lakehouse-airflow-web
     command: webserver
     ports:
-      - "8081:8080"
+      - "${AIRFLOW_PORT:-8081}:8080"
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -234,7 +250,7 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
-  # ------------------------------------------------------------- Producer
+  # Producer
   # docker compose --profile producer up -d --build producer
   producer:
     build: ./producer
@@ -243,16 +259,18 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
+    environment:
+      SOURCE_TOPIC: "${SOURCE_TOPIC:-payment-events}"
     command:
       - --bootstrap
       - kafka:29092
       - --rate
-      - "${PRODUCER_RATE:-50}"
+      - "${PRODUCER_RATE:-20}"
       - --fault-rate
       - "${PRODUCER_FAULT_RATE:-0.05}"
 
 volumes:
-  minio_data:
+  rustfs_data:
   pg_data:
   spark_ivy:
   airflow_logs:

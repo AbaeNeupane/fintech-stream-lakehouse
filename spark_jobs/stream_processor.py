@@ -11,14 +11,14 @@ from pyspark.sql import functions as F
 
 from validation import add_validity, error_reason, parse_events
 
-# --------------------------------------------------------------------------- config
+#  config
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka:29092")
 SOURCE_TOPIC = os.getenv("SOURCE_TOPIC", "payment-events")
 DLQ_TOPIC = os.getenv("DLQ_TOPIC", "dlq-events")
 
-S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://minio:9000")
-S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "admin")
-S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "password123")
+S3_ENDPOINT = os.getenv("S3_ENDPOINT", "http://rustfs:9000")
+S3_ACCESS_KEY = os.environ["S3_ACCESS_KEY"]  # provided by docker-compose from .env
+S3_SECRET_KEY = os.environ["S3_SECRET_KEY"]
 
 BRONZE_BUCKET = os.getenv("BRONZE_BUCKET", "bronze")
 SILVER_BUCKET = os.getenv("SILVER_BUCKET", "silver")
@@ -66,7 +66,7 @@ def main() -> None:
         .load()
     )
 
-    # ---------------------------------------------------------------- 1. Bronze
+    #  1. Bronze
     bronze_df = raw_stream.select(
         F.col("key").cast("string").alias("kafka_key"),
         F.col("value").cast("string").alias("raw_payload"),
@@ -87,10 +87,10 @@ def main() -> None:
         .start()
     )
 
-    # ------------------------------------------------- 2. Parse & validate contract
+    #  2. Parse & validate contract
     parsed_df = add_validity(parse_events(bronze_df))
 
-    # ------------------------------------------------------ 3. Dead-letter queue
+    #  3. Dead-letter queue
     dlq_df = parsed_df.filter(~F.col("is_valid")).select(
         F.coalesce(F.col("kafka_key"), F.lit("dlq")).alias("key"),
         F.to_json(
@@ -113,7 +113,7 @@ def main() -> None:
         .start()
     )
 
-    # ------------------------------- 4. Silver: watermark + dedup -> partitioned Parquet
+    # 4. Silver: watermark + dedup -> partitioned Parquet
     silver_df = (
         parsed_df.filter(F.col("is_valid"))
         .select(
