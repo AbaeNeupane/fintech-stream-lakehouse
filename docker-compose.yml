@@ -38,7 +38,7 @@ x-airflow-common: &airflow-common
     - airflow_logs:/opt/airflow/logs
 
 services:
-  # Kafka
+  # ---------------------------------------------------------------- Kafka
   kafka:
     image: apache/kafka:3.7.0
     container_name: lakehouse-kafka
@@ -98,7 +98,7 @@ services:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
-  # RustFS (S3 object store)
+  # ------------------------------------------------------ RustFS (S3 object store)
   # MinIO's official images were withdrawn, so the lakehouse buckets live in RustFS,
   # an S3-compatible store. Spark (s3a://) and DuckDB (s3://) talk to it on rustfs:9000.
   rustfs:
@@ -144,7 +144,7 @@ services:
         done
         echo "Buckets ready: $$BRONZE_BUCKET, $$SILVER_BUCKET, $$CHECKPOINT_BUCKET"
 
-  # Postgres
+  # ------------------------------------------------------------- Postgres
   postgres:
     image: postgres:15-alpine
     container_name: lakehouse-postgres
@@ -163,7 +163,7 @@ services:
       timeout: 5s
       retries: 10
 
-  # Spark
+  # ---------------------------------------------------------------- Spark
   # Runs the streaming job in local mode so the whole stack fits on a 4-core laptop.
   spark-streaming:
     image: apache/spark:3.5.1-python3
@@ -205,7 +205,7 @@ services:
       - spark.jars.ivy=/tmp/.ivy2
       - /opt/spark_jobs/stream_processor.py
 
-  #  Airflow
+  # -------------------------------------------------------------- Airflow
   airflow-init:
     <<: *airflow-common
     container_name: lakehouse-airflow-init
@@ -250,7 +250,7 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
-  # Producer
+  # ------------------------------------------------------------- Producer
   # docker compose --profile producer up -d --build producer
   producer:
     build: ./producer
