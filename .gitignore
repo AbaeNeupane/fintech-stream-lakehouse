@@ -1,8 +1,13 @@
+.github
 .env
 .venv/
 __pycache__/
 *.pyc
+tests/
 .pytest_cache/
 dbt_project/target/
 dbt_project/logs/
 dbt_project/dbt_packages/
+requirements.txt
+Makefile
+Pyproject.toml

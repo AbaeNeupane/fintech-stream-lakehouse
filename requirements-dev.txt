@@ -1,0 +1,5 @@
+confluent-kafka>=2.3,<3
+pydantic>=2.5,<3
+pytest>=8,<9
+ruff>=0.5
+pyspark==3.5.1
