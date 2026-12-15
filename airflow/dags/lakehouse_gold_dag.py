@@ -1,14 +1,19 @@
 """Hourly Silver -> Postgres sync (DuckDB) followed by a dbt build of the Gold marts.
 
-Every connection setting is read from environment variables (PG_*, S3_*, SILVER_BUCKET).
-docker-compose injects them into the Airflow containers from your .env file, so no host,
-user, password or key is written in this file.
+How the sync works:
+  1. DuckDB reads the Silver Parquet files from RustFS (S3) and exports the de-duplicated rows to a
+     temporary CSV file.
+  2. psycopg2 bulk-loads that CSV into a TEMP table and runs
+        INSERT ... ON CONFLICT (event_id) DO NOTHING
+     into silver.payments, all in one transaction. Re-running the task never creates duplicates.
 """
 from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import duckdb
 import psycopg2
@@ -37,26 +42,22 @@ CREATE TABLE IF NOT EXISTS silver.payments (
 );
 """
 
-INCREMENTAL_INSERT = """
-INSERT INTO pg.silver.payments
-SELECT
-    s.event_id,
-    s.account_id,
-    s.merchant_category,
-    s.amount,
-    s.currency,
-    s.status,
-    CAST(s.event_timestamp   AS TIMESTAMPTZ),
-    CAST(s.kafka_ingested_at AS TIMESTAMPTZ),
-    CAST(s.event_date        AS DATE)
-FROM (
-    SELECT *
+# Column order must match silver.payments (the CSV is loaded positionally).
+EXPORT_SILVER_TO_CSV = """
+COPY (
+    SELECT
+        event_id,
+        account_id,
+        merchant_category,
+        amount,
+        currency,
+        status,
+        CAST(event_timestamp   AS TIMESTAMPTZ) AS event_timestamp,
+        CAST(kafka_ingested_at AS TIMESTAMPTZ) AS kafka_ingested_at,
+        CAST(event_date        AS DATE)        AS event_date
     FROM read_parquet('s3://{silver_bucket}/payments/event_date=*/*.parquet', hive_partitioning = true)
     QUALIFY row_number() OVER (PARTITION BY event_id ORDER BY kafka_ingested_at) = 1
-) AS s
-WHERE NOT EXISTS (
-    SELECT 1 FROM pg.silver.payments AS p WHERE p.event_id = s.event_id
-)
+) TO '{csv_path}' (FORMAT csv, HEADER false)
 """
 
 
@@ -74,11 +75,6 @@ def _require(name: str) -> str:
 def _sql_quote(value: str) -> str:
     """Escape a value placed inside single quotes in a DuckDB statement."""
     return value.replace("'", "''")
-
-
-def _libpq_quote(value: str) -> str:
-    """Quote a value for a libpq 'key=value' connection string (handles spaces and quotes)."""
-    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def _pg_settings() -> dict[str, str]:
@@ -102,18 +98,16 @@ def _s3_settings() -> dict:
 
 
 def sync_silver_to_postgres(**_) -> None:
-    """Incrementally load new Silver Parquet rows into silver.payments (idempotent on event_id)."""
+    """Load new Silver rows into silver.payments (idempotent on event_id)."""
     pg = _pg_settings()
     s3 = _s3_settings()
     silver_bucket = _require("SILVER_BUCKET")
 
-    # Explicit DDL (with a primary key) instead of CREATE TABLE AS, so reruns never duplicate rows.
     with psycopg2.connect(**pg) as conn, conn.cursor() as cur:
         cur.execute(CREATE_SILVER_TABLE)
 
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute("INSTALL postgres; LOAD postgres;")
     con.execute("SET TimeZone = 'UTC';")
     con.execute(f"""
         SET s3_endpoint='{_sql_quote(s3['host'])}';
@@ -124,19 +118,34 @@ def sync_silver_to_postgres(**_) -> None:
         SET s3_url_style='path';
     """)
 
-    pg_conn_string = " ".join(f"{key}={_libpq_quote(value)}" for key, value in pg.items())
-    con.execute(f"ATTACH '{_sql_quote(pg_conn_string)}' AS pg (TYPE POSTGRES);")
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_path = Path(tmp) / "silver_payments.csv"
 
-    try:
-        inserted = con.execute(INCREMENTAL_INSERT.format(silver_bucket=silver_bucket)).fetchone()[0]
-    except duckdb.IOException as exc:
-        if "No files found" in str(exc):
-            raise AirflowSkipException(
-                "No Silver Parquet files yet - start the producer and Spark job first."
-            ) from exc
-        raise
+        # 1. Silver Parquet (RustFS) -> CSV, de-duplicated on event_id
+        try:
+            exported = con.execute(
+                EXPORT_SILVER_TO_CSV.format(silver_bucket=silver_bucket, csv_path=csv_path)
+            ).fetchone()[0]
+        except duckdb.IOException as exc:
+            if "No files found" in str(exc):
+                raise AirflowSkipException(
+                    "No Silver Parquet files yet - start the producer and Spark job first."
+                ) from exc
+            raise
+        log.info("Exported %s de-duplicated Silver rows", exported)
 
-    log.info("Inserted %s new rows into silver.payments", inserted)
+        # 2. CSV -> TEMP table -> silver.payments, in a single transaction
+        with psycopg2.connect(**pg) as conn, conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE payments_stage (LIKE silver.payments) ON COMMIT DROP")
+            with csv_path.open("r", encoding="utf-8") as handle:
+                cur.copy_expert("COPY payments_stage FROM STDIN WITH (FORMAT csv)", handle)
+            cur.execute(
+                "INSERT INTO silver.payments SELECT * FROM payments_stage "
+                "ON CONFLICT (event_id) DO NOTHING"
+            )
+            inserted = cur.rowcount
+
+    log.info("Inserted %s new rows into silver.payments (%s already present)", inserted, exported - inserted)
 
 
 with DAG(
