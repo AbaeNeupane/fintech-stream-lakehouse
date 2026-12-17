@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: stg_payments
+    description: "Cleaned payment events (one row per event_id)."
+    columns:
+      - name: event_id
+        data_tests:
+          - not_null
+          - unique
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ["APPROVED", "DECLINED", "PENDING"]
+      - name: currency
+        data_tests:
+          - accepted_values:
+              values: ["USD"]

@@ -1,0 +1,12 @@
+lakehouse_profile:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PG_HOST', 'postgres') }}"
+      user: "{{ env_var('PG_USER', 'lakehouse') }}"
+      password: "{{ env_var('PG_PASSWORD', 'password123') }}"
+      port: "{{ env_var('PG_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('PG_DB', 'warehouse') }}"
+      schema: gold
+      threads: 2

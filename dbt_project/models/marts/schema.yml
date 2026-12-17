@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: fct_hourly_account_spend
+    description: "Hourly aggregated payment metrics per account and merchant category."
+    columns:
+      - name: account_id
+        data_tests:
+          - not_null
+      - name: event_hour
+        data_tests:
+          - not_null
+      - name: approved_volume_usd
+        data_tests:
+          - not_null
+
+  - name: fct_daily_category_summary
+    description: "Daily payment metrics per merchant category."
+    columns:
+      - name: event_date
+        data_tests:
+          - not_null
+      - name: merchant_category
+        data_tests:
+          - not_null

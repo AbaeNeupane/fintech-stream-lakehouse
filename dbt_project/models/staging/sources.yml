@@ -1,0 +1,13 @@
+version: 2
+
+sources:
+  - name: silver
+    description: "Deduplicated payment events loaded from Silver Parquet by the Airflow DAG."
+    schema: silver
+    tables:
+      - name: payments
+        columns:
+          - name: event_id
+            data_tests:
+              - not_null
+              - unique
