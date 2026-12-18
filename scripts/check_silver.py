@@ -3,6 +3,7 @@
 Reads RUSTFS_API_PORT, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY and SILVER_BUCKET from .env,
 so there are no credentials in this file.   Usage:  python scripts/check_silver.py
 """
+
 from pathlib import Path
 
 import duckdb

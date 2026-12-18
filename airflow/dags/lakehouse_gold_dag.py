@@ -7,6 +7,7 @@ How the sync works:
         INSERT ... ON CONFLICT (event_id) DO NOTHING
      into silver.payments, all in one transaction. Re-running the task never creates duplicates.
 """
+
 from __future__ import annotations
 
 import logging
@@ -17,10 +18,11 @@ from pathlib import Path
 
 import duckdb
 import psycopg2
-from airflow import DAG
 from airflow.exceptions import AirflowSkipException
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
+
+from airflow import DAG
 
 log = logging.getLogger(__name__)
 
@@ -110,11 +112,11 @@ def sync_silver_to_postgres(**_) -> None:
     con.execute("INSTALL httpfs; LOAD httpfs;")
     con.execute("SET TimeZone = 'UTC';")
     con.execute(f"""
-        SET s3_endpoint='{_sql_quote(s3['host'])}';
-        SET s3_access_key_id='{_sql_quote(s3['access_key'])}';
-        SET s3_secret_access_key='{_sql_quote(s3['secret_key'])}';
+        SET s3_endpoint='{_sql_quote(s3["host"])}';
+        SET s3_access_key_id='{_sql_quote(s3["access_key"])}';
+        SET s3_secret_access_key='{_sql_quote(s3["secret_key"])}';
         SET s3_region='us-east-1';
-        SET s3_use_ssl={str(s3['use_ssl']).lower()};
+        SET s3_use_ssl={str(s3["use_ssl"]).lower()};
         SET s3_url_style='path';
     """)
 
@@ -124,7 +126,9 @@ def sync_silver_to_postgres(**_) -> None:
         # 1. Silver Parquet (RustFS) -> CSV, de-duplicated on event_id
         try:
             exported = con.execute(
-                EXPORT_SILVER_TO_CSV.format(silver_bucket=silver_bucket, csv_path=csv_path)
+                EXPORT_SILVER_TO_CSV.format(
+                    silver_bucket=silver_bucket, csv_path=csv_path
+                )
             ).fetchone()[0]
         except duckdb.IOException as exc:
             if "No files found" in str(exc):
@@ -136,16 +140,24 @@ def sync_silver_to_postgres(**_) -> None:
 
         # 2. CSV -> TEMP table -> silver.payments, in a single transaction
         with psycopg2.connect(**pg) as conn, conn.cursor() as cur:
-            cur.execute("CREATE TEMP TABLE payments_stage (LIKE silver.payments) ON COMMIT DROP")
+            cur.execute(
+                "CREATE TEMP TABLE payments_stage (LIKE silver.payments) ON COMMIT DROP"
+            )
             with csv_path.open("r", encoding="utf-8") as handle:
-                cur.copy_expert("COPY payments_stage FROM STDIN WITH (FORMAT csv)", handle)
+                cur.copy_expert(
+                    "COPY payments_stage FROM STDIN WITH (FORMAT csv)", handle
+                )
             cur.execute(
                 "INSERT INTO silver.payments SELECT * FROM payments_stage "
                 "ON CONFLICT (event_id) DO NOTHING"
             )
             inserted = cur.rowcount
 
-    log.info("Inserted %s new rows into silver.payments (%s already present)", inserted, exported - inserted)
+    log.info(
+        "Inserted %s new rows into silver.payments (%s already present)",
+        inserted,
+        exported - inserted,
+    )
 
 
 with DAG(
@@ -159,7 +171,6 @@ with DAG(
     default_args={"retries": 1, "retry_delay": timedelta(minutes=2)},
     tags=["lakehouse", "dbt", "duckdb"],
 ) as dag:
-
     load_silver = PythonOperator(
         task_id="sync_silver_parquet_to_warehouse",
         python_callable=sync_silver_to_postgres,

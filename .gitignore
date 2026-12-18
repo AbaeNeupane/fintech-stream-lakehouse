@@ -1,4 +1,5 @@
 .github
+.ruff_cache/
 .env
 .venv/
 __pycache__/
@@ -9,5 +10,4 @@ dbt_project/target/
 dbt_project/logs/
 dbt_project/dbt_packages/
 requirements.txt
-Makefile
-Pyproject.toml
+

@@ -4,11 +4,11 @@ Bronze : every Kafka record, untouched, as JSON files partitioned by ingest date
 Silver : validated + watermarked + deduplicated events as Parquet partitioned by event date.
 DLQ    : records that are unparseable or violate the data contract, sent back to Kafka.
 """
+
 import os
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-
 from validation import add_validity, error_reason, parse_events
 
 #  config
@@ -43,8 +43,10 @@ def build_spark() -> SparkSession:
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
         .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-        .config("spark.hadoop.fs.s3a.aws.credentials.provider",
-                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
+        .config(
+            "spark.hadoop.fs.s3a.aws.credentials.provider",
+            "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+        )
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
         .config("spark.sql.shuffle.partitions", "4")

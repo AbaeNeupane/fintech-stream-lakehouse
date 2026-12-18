@@ -1,5 +1,6 @@
 """Data contract for payment events (pydantic v2)."""
-from datetime import datetime, timezone
+
+from datetime import UTC, datetime
 from enum import Enum
 from uuid import UUID, uuid4
 
@@ -19,4 +20,4 @@ class PaymentEvent(BaseModel):
     amount: float = Field(..., gt=0, le=100000.0)
     currency: str = Field(default="USD", min_length=3, max_length=3)
     status: TransactionStatus
-    event_timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    event_timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
