@@ -1,0 +1,11 @@
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["producer", "spark_jobs", "tests"]
+extend-exclude = ["dbt_project/target", ".venv", ".github/modernize"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
