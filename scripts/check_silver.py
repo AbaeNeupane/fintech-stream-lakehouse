@@ -3,6 +3,7 @@
 Reads RUSTFS_API_PORT, RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY and SILVER_BUCKET from .env,
 so there are no credentials in this file.   Usage:  python scripts/check_silver.py
 """
+# Checking comments
 
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import duckdb
 def load_env(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.split(" #", 1)[0].strip()  # drop inline comments
+        line = raw.split(" #", 1)[0].strip()  
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             values[key.strip()] = value.strip().strip('"').strip("'")
